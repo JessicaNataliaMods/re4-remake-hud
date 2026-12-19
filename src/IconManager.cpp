@@ -125,6 +125,9 @@ bool IconManager::LoadPngToTexture(const std::wstring& path, IconTexture& outTex
     IDirect3DTexture9* tex = nullptr;
     HRESULT hr = m_device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr);
     if (FAILED(hr) || !tex) {
+        hr = m_device->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr);
+    }
+    if (FAILED(hr) || !tex) {
         bmp.UnlockBits(&data);
         return false;
     }
@@ -179,7 +182,11 @@ bool IconManager::CreateFallbackTexture(uint32_t weaponId, IconTexture& outTex) 
     if (bmp.LockBits(&rect, ImageLockModeRead, PixelFormat32bppARGB, &data) != Ok) return false;
 
     IDirect3DTexture9* tex = nullptr;
-    if (FAILED(m_device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex) {
+    HRESULT hr = m_device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr);
+    if (FAILED(hr) || !tex) {
+        hr = m_device->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr);
+    }
+    if (FAILED(hr) || !tex) {
         bmp.UnlockBits(&data);
         return false;
     }

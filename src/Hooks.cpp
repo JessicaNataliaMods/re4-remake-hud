@@ -7,6 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <atomic>
+#include <fstream>
+#include <cstdio>
+#include <cstdarg>
 
 namespace {
     using EndSceneFn   = HRESULT(WINAPI*)(IDirect3DDevice9*);
@@ -21,6 +24,9 @@ namespace {
     HudState           g_state;
 
     // Chained hook originals
+    VoidFn                  g_origHudDraw        = nullptr;
+    GtaSA::CallHookRecord   g_recHudDraw{};
+
     VoidFn                  g_origDrawPlayerInfo = nullptr;
     GtaSA::CallHookRecord   g_recDrawPlayerInfo{};
 
@@ -113,18 +119,33 @@ namespace {
 
     IDirect3DDevice9*  g_device       = nullptr;
     void**             g_vtable       = nullptr;
-    EndSceneFn         g_origEndScene = nullptr;
     ResetFn            g_origReset    = nullptr;
-    WNDPROC            g_origWndProc  = nullptr;
-    HWND               g_hwnd         = nullptr;
 
     std::atomic<bool>  g_running{ false };
     std::atomic<bool>  g_hooksInstalled{ false };
-    std::atomic<int>   g_wheelDelta{ 0 };
     HANDLE             g_initThread = nullptr;
 
     bool               g_rendererInit     = false;
+    bool               g_loggedEndScene   = false;
+    bool               g_loggedRender     = false;
+    uint32_t           g_hudCallCount     = 0;
+    uint32_t           g_renderCallCount  = 0;
+    float              g_heartbeatTimer   = 0.0f;
+    std::wstring       g_logPath;
+
+    void WriteLog(const char* fmt, ...) {
+        if (!g_cfg.enableLog || g_logPath.empty()) return;
+        std::ofstream f(g_logPath, std::ios::app);
+        if (!f.is_open()) return;
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        vsnprintf(buf, sizeof(buf), fmt, args);
+        va_end(args);
+        f << buf << "\n";
+    }
     bool               g_slowMoActive     = false;
+    bool               g_wasOnFoot        = false;
     uint8_t            g_lastGtaSlot      = 255;
     float              g_crossTimer       = 0.0f;
     float              g_switchInputGrace = 0.0f;
@@ -170,16 +191,6 @@ namespace {
         vtable[index] = newFn;
         VirtualProtect(&vtable[index], sizeof(void*), oldProtect, &oldProtect);
         return true;
-    }
-
-    LRESULT CALLBACK HookedWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        if (msg == WM_MOUSEWHEEL && g_cfg.enableMouseWheel && !GtaSA::IsMenuActive()) {
-            short delta = GET_WHEEL_DELTA_WPARAM(wParam);
-            if (delta != 0) {
-                g_wheelDelta.fetch_add(delta > 0 ? 1 : -1);
-            }
-        }
-        return CallWindowProcW(g_origWndProc, hwnd, msg, wParam, lParam);
     }
 
     bool IsSlotPopulated(uintptr_t ped, int gtaSlot) {
@@ -296,8 +307,14 @@ namespace {
         }
     }
 
+    inline float SanitizeFloat(float v, float fallback, float minV, float maxV) {
+        if (!std::isfinite(v)) return fallback;
+        return (std::max)(minV, (std::min)(maxV, v));
+    }
+
     void UpdateLogic(float dt) {
-        g_state.timeSec += dt;
+        if (!std::isfinite(dt) || dt < 0.0001f || dt > 0.1f) dt = 0.016f;
+        g_state.timeSec = std::isfinite(g_state.timeSec) ? (g_state.timeSec + dt) : 0.0f;
 
         uintptr_t ped = GtaSA::GetPlayerPed();
         if (!ped || GtaSA::IsMenuActive() || GtaSA::IsCutsceneActive()) {
@@ -308,13 +325,20 @@ namespace {
             return;
         }
 
-        // Health & Armor smooth interpolation
-        float hp    = GtaSA::GetPlayerHealth(ped);
-        float maxHp = GtaSA::GetPlayerMaxHealth(ped);
-        float arm   = GtaSA::GetPlayerArmour(ped);
+        // Health & Armor smooth interpolation (with NaN/Inf safeguards)
+        float hp    = SanitizeFloat(GtaSA::GetPlayerHealth(ped), 100.0f, 0.0f, 10000.0f);
+        float maxHp = SanitizeFloat(GtaSA::GetPlayerMaxHealth(ped), 100.0f, 1.0f, 10000.0f);
+        float arm   = SanitizeFloat(GtaSA::GetPlayerArmour(ped), 0.0f, 0.0f, 1000.0f);
 
-        g_state.healthRatio = (std::max)(0.0f, (std::min)(1.0f, hp / maxHp));
-        g_state.armourRatio = (std::max)(0.0f, (std::min)(1.0f, arm / 100.0f));
+        g_state.healthRatio   = SanitizeFloat(hp / maxHp, 1.0f, 0.0f, 1.0f);
+        g_state.armourRatio   = SanitizeFloat(arm / 100.0f, 0.0f, 0.0f, 1.0f);
+        g_state.displayHealth = SanitizeFloat(g_state.displayHealth, g_state.healthRatio, 0.0f, 1.0f);
+        g_state.displayArmour = SanitizeFloat(g_state.displayArmour, g_state.armourRatio, 0.0f, 1.0f);
+        g_state.damageTrail   = SanitizeFloat(g_state.damageTrail, g_state.displayHealth, 0.0f, 1.0f);
+        g_state.crossAlpha    = SanitizeFloat(g_state.crossAlpha, 0.0f, 0.0f, 1.0f);
+        g_state.wantedAlpha   = SanitizeFloat(g_state.wantedAlpha, 0.0f, 0.0f, 1.0f);
+        g_crossTimer          = SanitizeFloat(g_crossTimer, 0.0f, 0.0f, 30.0f);
+        g_switchInputGrace    = SanitizeFloat(g_switchInputGrace, 0.0f, 0.0f, 2.0f);
 
         float hpLerp = (std::min)(1.0f, dt * 10.0f);
         g_state.displayHealth += (g_state.healthRatio - g_state.displayHealth) * hpLerp;
@@ -330,113 +354,123 @@ namespace {
         bool onFoot = !GtaSA::IsPlayerInVehicle(ped) && hp > 0.0f;
         uint8_t curSlot = GtaSA::GetActiveWeaponSlot(ped);
 
-        // Populate wheel slots first so number keys 1..8 equip whatever is currently displayed in that slot
-        PopulateWheelSlots(ped, curSlot);
+        if (g_cfg.enableWeaponCross) {
+            PopulateWheelSlots(ped, curSlot);
 
-        // Hold key (default TAB) keeps cross visible
-        bool holdDown = (GetAsyncKeyState(g_cfg.crossHoldKey) & 0x8000) != 0;
-        if (holdDown) {
-            g_crossTimer = (std::max)(g_crossTimer, 0.25f);
-            if (g_cfg.slowMoWhenHeld && onFoot) {
-                GtaSA::SetTimeScale(g_cfg.slowMoScale);
-                g_slowMoActive = true;
+            // Hold key (default TAB) keeps cross visible
+            bool holdDown = (GetAsyncKeyState(g_cfg.crossHoldKey) & 0x8000) != 0;
+            if (holdDown) {
+                g_crossTimer = (std::max)(g_crossTimer, 0.25f);
+                if (g_cfg.slowMoWhenHeld && onFoot) {
+                    GtaSA::SetTimeScale(g_cfg.slowMoScale);
+                    g_slowMoActive = true;
+                }
+            } else if (g_slowMoActive) {
+                GtaSA::SetTimeScale(1.0f);
+                g_slowMoActive = false;
             }
-        } else if (g_slowMoActive) {
-            GtaSA::SetTimeScale(1.0f);
-            g_slowMoActive = false;
-        }
 
-        // Direct quick-select keys (1-8 -> Page 1, 9/0/-/= -> Page 2)
-        if (g_cfg.enableNumberKeys && onFoot) {
-            const int vkeys[12] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', VK_OEM_MINUS, VK_OEM_PLUS };
-            for (int i = 0; i < 12; ++i) {
-                bool down = (GetAsyncKeyState(vkeys[i]) & 0x8000) != 0;
-                if (down && !g_prevKeyState[i]) {
-                    if (i < 8) {
-                        if (g_page1Cache[i].hasWeapon) {
-                            GtaSA::SetCurrentWeaponSlot(ped, g_page1Cache[i].gtaSlot);
-                        } else if (i == 0) {
-                            GtaSA::SetCurrentWeaponSlot(ped, 0);
-                        }
-                        g_crossTimer = g_cfg.crossDisplaySeconds;
-                        g_switchInputGrace = 0.25f;
-                    } else {
-                        int p2Idx = i - 8;
-                        if (g_page2Cache[p2Idx].hasWeapon) {
-                            GtaSA::SetCurrentWeaponSlot(ped, g_page2Cache[p2Idx].gtaSlot);
+            // Direct quick-select keys (1-8 -> Page 1, 9/0/-/= -> Page 2)
+            if (g_cfg.enableNumberKeys && onFoot) {
+                const int vkeys[12] = { '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', VK_OEM_MINUS, VK_OEM_PLUS };
+                for (int i = 0; i < 12; ++i) {
+                    bool down = (GetAsyncKeyState(vkeys[i]) & 0x8000) != 0;
+                    if (down && !g_prevKeyState[i]) {
+                        if (i < 8) {
+                            if (g_page1Cache[i].hasWeapon) {
+                                GtaSA::SetCurrentWeaponSlot(ped, g_page1Cache[i].gtaSlot);
+                            } else if (i == 0) {
+                                GtaSA::SetCurrentWeaponSlot(ped, 0);
+                            }
                             g_crossTimer = g_cfg.crossDisplaySeconds;
                             g_switchInputGrace = 0.25f;
+                        } else {
+                            int p2Idx = i - 8;
+                            if (g_page2Cache[p2Idx].hasWeapon) {
+                                GtaSA::SetCurrentWeaponSlot(ped, g_page2Cache[p2Idx].gtaSlot);
+                                g_crossTimer = g_cfg.crossDisplaySeconds;
+                                g_switchInputGrace = 0.25f;
+                            }
+                        }
+                    }
+                    g_prevKeyState[i] = down;
+                }
+            }
+
+            // Middle click swaps inner/outer slot on the active arm while the cross is open
+            if (g_cfg.enableMouseWheel && onFoot && g_state.crossAlpha > 0.15f) {
+                bool mbDown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+                if (mbDown && !g_prevMButton) {
+                    for (int i = 0; i < 8; ++i) {
+                        if (g_state.slots[i].isSelected) {
+                            int paired = (i < 4) ? (i + 4) : (i - 4);
+                            if (g_state.slots[paired].hasWeapon) {
+                                GtaSA::SetCurrentWeaponSlot(ped, g_state.slots[paired].gtaSlot);
+                                g_switchInputGrace = 0.25f;
+                            }
+                            g_crossTimer = g_cfg.crossDisplaySeconds;
+                            break;
                         }
                     }
                 }
-                g_prevKeyState[i] = down;
+                g_prevMButton = mbDown;
+            } else {
+                g_prevMButton = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
             }
-        }
 
-        // Middle click swaps inner/outer slot on the active arm while the cross is open
-        if (g_cfg.enableMouseWheel && onFoot && g_state.crossAlpha > 0.15f) {
-            bool mbDown = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
-            if (mbDown && !g_prevMButton) {
-                for (int i = 0; i < 8; ++i) {
-                    if (g_state.slots[i].isSelected) {
-                        int paired = (i < 4) ? (i + 4) : (i - 4);
-                        if (g_state.slots[paired].hasWeapon) {
-                            GtaSA::SetCurrentWeaponSlot(ped, g_state.slots[paired].gtaSlot);
-                            g_switchInputGrace = 0.25f;
-                        }
-                        g_crossTimer = g_cfg.crossDisplaySeconds;
-                        break;
-                    }
+            if (g_switchInputGrace > 0.0f) {
+                g_switchInputGrace -= dt;
+                if (g_switchInputGrace < 0.0f) g_switchInputGrace = 0.0f;
+            }
+
+            // Track Q / E native GTA SA weapon-cycle keys (only while on foot)
+            if (onFoot) {
+                bool qDown = (GetAsyncKeyState('Q') & 0x8000) != 0;
+                bool eDown = (GetAsyncKeyState('E') & 0x8000) != 0;
+                if ((qDown && !g_prevQEState[0]) || (eDown && !g_prevQEState[1])) {
+                    g_switchInputGrace = 0.25f;
                 }
+                g_prevQEState[0] = qDown;
+                g_prevQEState[1] = eDown;
+            } else {
+                g_prevQEState[0] = false;
+                g_prevQEState[1] = false;
             }
-            g_prevMButton = mbDown;
-        } else {
-            g_prevMButton = (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
-        }
 
-        if (g_switchInputGrace > 0.0f) {
-            g_switchInputGrace -= dt;
-            if (g_switchInputGrace < 0.0f) g_switchInputGrace = 0.0f;
-        }
-
-        // Track Q / E native GTA SA weapon-cycle keys (only while on foot)
-        if (onFoot) {
-            bool qDown = (GetAsyncKeyState('Q') & 0x8000) != 0;
-            bool eDown = (GetAsyncKeyState('E') & 0x8000) != 0;
-            if ((qDown && !g_prevQEState[0]) || (eDown && !g_prevQEState[1])) {
+            // DirectInput mouse wheel state
+            bool diWheel = (*reinterpret_cast<uint8_t*>(GtaSA::ADDR_MOUSE_WHEEL_UP) != 0) ||
+                           (*reinterpret_cast<uint8_t*>(GtaSA::ADDR_MOUSE_WHEEL_DOWN) != 0);
+            if (g_cfg.enableMouseWheel && diWheel && onFoot) {
                 g_switchInputGrace = 0.25f;
+                g_crossTimer = g_cfg.crossDisplaySeconds;
             }
-            g_prevQEState[0] = qDown;
-            g_prevQEState[1] = eDown;
+
+            // Detect real weapon slot changes (works with mouse wheel, Q/E, and GInputSA gamepad)
+            // while ignoring automatic holstering during falls (!standing) or vehicle enter/exit (!g_wasOnFoot)
+            curSlot = GtaSA::GetActiveWeaponSlot(ped);
+            bool standing = GtaSA::IsPlayerStanding(ped);
+            if (g_lastGtaSlot != 255 && curSlot != g_lastGtaSlot && onFoot && g_wasOnFoot) {
+                if (standing || g_switchInputGrace > 0.0f) {
+                    g_crossTimer = g_cfg.crossDisplaySeconds;
+                }
+            }
+            g_lastGtaSlot = curSlot;
+            g_wasOnFoot   = onFoot;
+
+            // Cross fade animation
+            if (g_crossTimer > 0.0f && !holdDown) {
+                g_crossTimer -= dt;
+                if (g_crossTimer < 0.0f) g_crossTimer = 0.0f;
+            }
+
+            float targetAlpha = (holdDown || g_crossTimer > 0.0f) ? 1.0f : 0.0f;
+            float fadeSpeed   = (targetAlpha > g_state.crossAlpha) ? 12.0f : 4.5f;
+            g_state.crossAlpha += (targetAlpha - g_state.crossAlpha) * (std::min)(1.0f, dt * fadeSpeed);
+            if (g_state.crossAlpha < 0.005f && targetAlpha == 0.0f) g_state.crossAlpha = 0.0f;
         } else {
-            g_prevQEState[0] = false;
-            g_prevQEState[1] = false;
+            g_state.crossAlpha = 0.0f;
+            g_crossTimer = 0.0f;
         }
-
-        // Mouse wheel capture
-        int wheel = g_wheelDelta.exchange(0);
-        if (wheel != 0 && onFoot) {
-            g_switchInputGrace = 0.25f;
-            g_crossTimer = g_cfg.crossDisplaySeconds;
-        }
-
-        // Only pop the RE4R cross on slot changes caused by an actual weapon-switch input
-        curSlot = GtaSA::GetActiveWeaponSlot(ped);
-        if (g_lastGtaSlot != 255 && curSlot != g_lastGtaSlot && onFoot && g_switchInputGrace > 0.0f) {
-            g_crossTimer = g_cfg.crossDisplaySeconds;
-        }
-        g_lastGtaSlot = curSlot;
-
-        // Cross fade animation
-        if (g_crossTimer > 0.0f && !holdDown) {
-            g_crossTimer -= dt;
-            if (g_crossTimer < 0.0f) g_crossTimer = 0.0f;
-        }
-
-        float targetAlpha = (holdDown || g_crossTimer > 0.0f) ? 1.0f : 0.0f;
-        float fadeSpeed   = (targetAlpha > g_state.crossAlpha) ? 12.0f : 4.5f;
-        g_state.crossAlpha += (targetAlpha - g_state.crossAlpha) * (std::min)(1.0f, dt * fadeSpeed);
-        if (g_state.crossAlpha < 0.005f && targetAlpha == 0.0f) g_state.crossAlpha = 0.0f;
 
         g_state.healthHudAlpha = 1.0f;
 
@@ -457,41 +491,71 @@ namespace {
         g_state.activeState    = activeW.m_nState;
     }
 
-    HRESULT WINAPI HookedEndScene(IDirect3DDevice9* device) {
-        if (g_running.load() && device) {
-            if (!g_rendererInit) {
-                std::wstring iconsDir = g_cfg.asiDirectory + L"\\RE4R_HUD\\icons";
-                g_renderer.Initialize(device, iconsDir, g_cfg);
-                QueryPerformanceFrequency(&g_freq);
-                QueryPerformanceCounter(&g_lastTime);
-                g_rendererInit = true;
-            }
-
-            LARGE_INTEGER now{};
-            QueryPerformanceCounter(&now);
-            float dt = (g_freq.QuadPart > 0)
-                ? static_cast<float>(now.QuadPart - g_lastTime.QuadPart) / static_cast<float>(g_freq.QuadPart)
-                : 0.016f;
-            g_lastTime = now;
-            if (dt < 0.0001f) dt = 0.0001f;
-            if (dt > 0.1f)    dt = 0.1f;
-
-            UpdateLogic(dt);
-
-            uintptr_t ped = GtaSA::GetPlayerPed();
-            if (ped && !GtaSA::IsMenuActive() && !GtaSA::IsCutsceneActive()) {
-                D3DVIEWPORT9 vp{};
-                if (SUCCEEDED(device->GetViewport(&vp)) && vp.Width > 0 && vp.Height > 0) {
-                    g_renderer.Render(device, static_cast<int>(vp.Width), static_cast<int>(vp.Height), g_cfg, g_state);
-                }
-            }
+    void __cdecl HookedHudDraw() {
+        if (g_origHudDraw) {
+            g_origHudDraw();
         }
-        return g_origEndScene(device);
+        if (!g_running.load()) return;
+
+        IDirect3DDevice9* device = GtaSA::GetD3D9Device();
+        if (!device) return;
+
+        if (!g_rendererInit || device != g_device) {
+            if (g_rendererInit && device != g_device) {
+                g_renderer.Shutdown();
+            }
+            g_device = device;
+            std::wstring iconsDir = g_cfg.asiDirectory + L"\\RE4R_HUD\\icons";
+            g_renderer.Initialize(device, iconsDir, g_cfg);
+            QueryPerformanceFrequency(&g_freq);
+            QueryPerformanceCounter(&g_lastTime);
+            g_rendererInit = true;
+        }
+
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        float dt = (g_freq.QuadPart > 0)
+            ? static_cast<float>(now.QuadPart - g_lastTime.QuadPart) / static_cast<float>(g_freq.QuadPart)
+            : 0.016f;
+        g_lastTime = now;
+        if (dt < 0.0001f) dt = 0.0001f;
+        if (dt > 0.1f)    dt = 0.1f;
+
+        UpdateLogic(dt);
+        ++g_hudCallCount;
+        g_heartbeatTimer += dt;
+
+        if (!g_loggedEndScene) {
+            g_loggedEndScene = true;
+            D3DVIEWPORT9 vp{};
+            HRESULT hrVp = device->GetViewport(&vp);
+            WriteLog("HudDraw first call: hrVp=0x%08X viewport=%ux%u", static_cast<unsigned>(hrVp), vp.Width, vp.Height);
+        }
+
+        uintptr_t ped = GtaSA::GetPlayerPed();
+        bool menu = GtaSA::IsMenuActive();
+        bool cut  = GtaSA::IsCutsceneActive();
+
+        if (ped && !menu && !cut) {
+            D3DVIEWPORT9 vp{};
+            HRESULT hrVp = device->GetViewport(&vp);
+            int drawW = (SUCCEEDED(hrVp) && vp.Width >= 320)  ? static_cast<int>(vp.Width)  : GtaSA::GetScreenWidth();
+            int drawH = (SUCCEEDED(hrVp) && vp.Height >= 200) ? static_cast<int>(vp.Height) : GtaSA::GetScreenHeight();
+            if (!g_loggedRender) {
+                g_loggedRender = true;
+                WriteLog("Render first frame: ped=0x%08X viewport=%dx%d", static_cast<unsigned>(ped), drawW, drawH);
+            }
+            ++g_renderCallCount;
+            g_renderer.Render(device, drawW, drawH, g_cfg, g_state);
+        }
     }
 
     HRESULT WINAPI HookedReset(IDirect3DDevice9* device, D3DPRESENT_PARAMETERS* pp) {
+        WriteLog("Reset called: device=0x%p", device);
         g_renderer.OnLostDevice();
+        g_rendererInit = false;
         HRESULT hr = g_origReset(device, pp);
+        WriteLog("Reset returned: hr=0x%08X", static_cast<unsigned>(hr));
         if (SUCCEEDED(hr)) {
             g_renderer.OnResetDevice(device);
         }
@@ -509,49 +573,61 @@ namespace {
 
         g_cfg.Load(dir);
 
+        if (g_cfg.enableLog) {
+            g_logPath = dir + L"\\RE4R_HUD.log";
+            std::ofstream clearLog(g_logPath, std::ios::trunc);
+            clearLog.close();
+            WriteLog("RE4R_HUD initialized (HideVanillaHUD=%d, MoveZoneTextUp=%d, ShowWanted=%d)",
+                g_cfg.hideVanillaHUD ? 1 : 0, g_cfg.moveZoneTextUp ? 1 : 0, g_cfg.showWantedStars ? 1 : 0);
+        }
+
         IDirect3DDevice9* dev = nullptr;
         while (g_running.load()) {
             dev = GtaSA::GetD3D9Device();
             if (dev != nullptr) {
                 D3DDEVICE_CREATION_PARAMETERS cp{};
                 if (SUCCEEDED(dev->GetCreationParameters(&cp)) && cp.hFocusWindow) {
-                    g_hwnd = cp.hFocusWindow;
                     break;
                 }
             }
             Sleep(50);
         }
 
-        if (!g_running.load() || !dev) return 0;
+        if (!g_running.load() || !dev) {
+            WriteLog("Init aborted before D3D9 device was ready.");
+            return 0;
+        }
 
         g_device = dev;
         g_vtable = *reinterpret_cast<void***>(dev);
+        WriteLog("D3D9 device=0x%p vtable=0x%p", dev, g_vtable);
 
         // Install chained hooks
+        {
+            bool okHud = GtaSA::InterceptCall(&g_origHudDraw, &HookedHudDraw, GtaSA::ADDR_HUD_CALL_DRAW, g_recHudDraw);
+            WriteLog("Hook CHud::Draw (0x53E4FF): %s (orig=0x%p)", okHud ? "OK" : "FAILED", g_origHudDraw);
+        }
         if (g_cfg.hideVanillaHUD) {
-            GtaSA::InterceptCall(&g_origDrawPlayerInfo, &HookedDrawPlayerInfo, GtaSA::ADDR_HUD_CALL_PINFO, g_recDrawPlayerInfo);
+            bool ok = GtaSA::InterceptCall(&g_origDrawPlayerInfo, &HookedDrawPlayerInfo, GtaSA::ADDR_HUD_CALL_PINFO, g_recDrawPlayerInfo);
+            WriteLog("Hook DrawPlayerInfo: %s (orig=0x%p)", ok ? "OK" : "FAILED", g_origDrawPlayerInfo);
         }
         if (g_cfg.showWantedStars) {
             uintptr_t wantedCall = FindCallSite(GtaSA::ADDR_HUD_DRAW, 0x260, GtaSA::ADDR_HUD_DRAW_WANTED);
-            if (wantedCall) {
-                GtaSA::InterceptCall(&g_origDrawWanted, &HookedDrawWanted, wantedCall, g_recDrawWanted);
-            }
+            bool ok = wantedCall && GtaSA::InterceptCall(&g_origDrawWanted, &HookedDrawWanted, wantedCall, g_recDrawWanted);
+            WriteLog("Hook DrawWanted: %s (site=0x%08X orig=0x%p)", ok ? "OK" : "FAILED", static_cast<unsigned>(wantedCall), g_origDrawWanted);
         }
-        if (g_cfg.moveZoneTextUp) {
+        if (g_cfg.enableHealthHUD && g_cfg.moveZoneTextUp) {
             InterceptFontPrintsInRange(GtaSA::ADDR_HUD_DRAW_AREA_NAME, 0x440);
             InterceptFontPrintsInRange(GtaSA::ADDR_HUD_DRAW_VEH_NAME,  0x2E0);
+            WriteLog("Hook Area/Veh text calls: %d site(s)", g_numTextHooks);
         }
-        if (g_cfg.enableMouseWheel) {
+        if (g_cfg.enableWeaponCross && g_cfg.enableMouseWheel) {
             InterceptLookBehindInRange(GtaSA::ADDR_CAMERA_CODE_START, GtaSA::ADDR_CAMERA_CODE_LEN);
+            WriteLog("Hook LookBehindForPed calls: %d site(s)", g_numLookHooks);
         }
 
-        PatchVtableSlot(g_vtable, 16, reinterpret_cast<void*>(&HookedReset), reinterpret_cast<void**>(&g_origReset));
-        PatchVtableSlot(g_vtable, 42, reinterpret_cast<void*>(&HookedEndScene), reinterpret_cast<void**>(&g_origEndScene));
-
-        if (g_hwnd) {
-            g_origWndProc = reinterpret_cast<WNDPROC>(
-                SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&HookedWndProc)));
-        }
+        bool okReset = PatchVtableSlot(g_vtable, 16, reinterpret_cast<void*>(&HookedReset), reinterpret_cast<void**>(&g_origReset));
+        WriteLog("Vtable hook: Reset=%s (orig=0x%p)", okReset ? "OK" : "FAILED", g_origReset);
 
         g_hooksInstalled.store(true);
         return 0;
@@ -572,13 +648,8 @@ namespace Hooks {
             g_initThread = nullptr;
         }
         if (g_hooksInstalled.load()) {
-            if (g_hwnd && g_origWndProc) {
-                SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
-                g_origWndProc = nullptr;
-            }
             if (g_vtable) {
-                if (g_origEndScene) PatchVtableSlot(g_vtable, 42, reinterpret_cast<void*>(g_origEndScene), nullptr);
-                if (g_origReset)    PatchVtableSlot(g_vtable, 16, reinterpret_cast<void*>(g_origReset), nullptr);
+                if (g_origReset) PatchVtableSlot(g_vtable, 16, reinterpret_cast<void*>(g_origReset), nullptr);
             }
             for (int i = g_numLookHooks - 1; i >= 0; --i) {
                 GtaSA::RestoreCall(g_recLookBehind[i]);
@@ -590,6 +661,7 @@ namespace Hooks {
             g_numTextHooks = 0;
             GtaSA::RestoreCall(g_recDrawWanted);
             GtaSA::RestoreCall(g_recDrawPlayerInfo);
+            GtaSA::RestoreCall(g_recHudDraw);
             g_renderer.Shutdown();
             g_hooksInstalled.store(false);
         }

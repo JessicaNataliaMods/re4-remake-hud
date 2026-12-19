@@ -53,7 +53,7 @@ public:
     void Render(IDirect3DDevice9* device, int screenW, int screenH, const ModConfig& cfg, const HudState& state);
 
 private:
-    void Begin2D(IDirect3DDevice9* device);
+    void Begin2D(IDirect3DDevice9* device, int screenW, int screenH);
     void End2D(IDirect3DDevice9* device);
 
     void DrawRect(float x, float y, float w, float h, D3DCOLOR color);

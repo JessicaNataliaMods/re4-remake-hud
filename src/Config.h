@@ -11,10 +11,12 @@ struct RgbColor {
 struct ModConfig {
     // [General]
     bool         hideVanillaHUD = true;
+    bool         enableLog      = false;
     float        hudScale       = 1.0f;
     std::wstring fontName       = L"Bahnschrift";
 
     // [WeaponCross]
+    bool  enableWeaponCross   = true;
     int   crossHoldKey        = 0x09; // VK_TAB
     float crossDisplaySeconds = 2.4f;
     bool  enableNumberKeys    = true;
@@ -26,7 +28,8 @@ struct ModConfig {
     float crossOffsetY        = 0.0f;
 
     // [HealthHUD]
-    bool  moveZoneTextUp = true;
+    bool  enableHealthHUD = true;
+    bool  moveZoneTextUp  = true;
     float zoneTextShiftY = 155.0f;
     bool  showArmorArc   = true;
     float healthOffsetX  = 0.0f;

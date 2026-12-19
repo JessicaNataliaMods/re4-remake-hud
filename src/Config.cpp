@@ -46,11 +46,15 @@ void ModConfig::SaveDefault(const std::wstring& iniPath) {
         << "[General]\n"
         << "; Hide vanilla GTA SA health, armor, weapon and ammo HUD (1 = on, 0 = off)\n"
         << "HideVanillaHUD=1\n"
+        << "; Write startup and hook diagnostics to RE4R_HUD.log (1 = on, 0 = off)\n"
+        << "EnableLog=0\n"
         << "; Overall HUD scale multiplier (default: 1.0)\n"
         << "HUDScale=1.0\n"
         << "; Font family used for HUD text (e.g. Bahnschrift, Segoe UI, Arial)\n"
         << "FontName=Bahnschrift\n\n"
         << "[WeaponCross]\n"
+        << "; Enable the RE4R weapon cross (1 = on, 0 = off)\n"
+        << "Enabled=1\n"
         << "; Virtual key code to hold the weapon cross open (9 = TAB, 81 = Q, 69 = E)\n"
         << "HoldKey=9\n"
         << "; Duration in seconds the cross stays visible after switching weapons\n"
@@ -68,6 +72,8 @@ void ModConfig::SaveDefault(const std::wstring& iniPath) {
         << "OffsetX=0\n"
         << "OffsetY=0\n\n"
         << "[HealthHUD]\n"
+        << "; Enable the bottom-right RE4R health and ammo circle (1 = on, 0 = off)\n"
+        << "Enabled=1\n"
         << "; Move zone and vehicle names above the health circle (1 = on, 0 = off)\n"
         << "MoveZoneTextUp=1\n"
         << "; Vertical shift in pixels for zone and vehicle names (1080p base)\n"
@@ -120,10 +126,12 @@ void ModConfig::Load(const std::wstring& moduleDir) {
 
     const wchar_t* p = iniPath.c_str();
     hideVanillaHUD      = GetPrivateProfileIntW(L"General", L"HideVanillaHUD", 1, p) != 0;
+    enableLog           = GetPrivateProfileIntW(L"General", L"EnableLog", 0, p) != 0;
     hudScale            = (std::max)(0.4f, (std::min)(2.5f, ReadIniFloat(L"General", L"HUDScale", 1.0f, p)));
     fontName            = ReadIniString(L"General", L"FontName", L"Bahnschrift", p);
     if (fontName.empty()) fontName = L"Bahnschrift";
 
+    enableWeaponCross   = GetPrivateProfileIntW(L"WeaponCross", L"Enabled", 1, p) != 0;
     crossHoldKey        = GetPrivateProfileIntW(L"WeaponCross", L"HoldKey", 0x09, p);
     crossDisplaySeconds = ReadIniFloat(L"WeaponCross", L"DisplaySeconds", 2.4f, p);
     enableNumberKeys    = GetPrivateProfileIntW(L"WeaponCross", L"EnableNumberKeys", 1, p) != 0;
@@ -134,6 +142,7 @@ void ModConfig::Load(const std::wstring& moduleDir) {
     crossOffsetX        = ReadIniFloat(L"WeaponCross", L"OffsetX", 0.0f, p);
     crossOffsetY        = ReadIniFloat(L"WeaponCross", L"OffsetY", 0.0f, p);
 
+    enableHealthHUD     = GetPrivateProfileIntW(L"HealthHUD", L"Enabled", 1, p) != 0;
     moveZoneTextUp      = GetPrivateProfileIntW(L"HealthHUD", L"MoveZoneTextUp", 1, p) != 0;
     zoneTextShiftY      = ReadIniFloat(L"HealthHUD", L"ZoneTextShiftY", 155.0f, p);
     showArmorArc        = GetPrivateProfileIntW(L"HealthHUD", L"ShowArmorArc", 1, p) != 0;

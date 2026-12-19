@@ -77,6 +77,7 @@ namespace GtaSA {
     constexpr uintptr_t ADDR_SET_CUR_WEAPON      = 0x5E61F0;
     constexpr uintptr_t ADDR_FIND_PLAYER_WANTED  = 0x56E230; // CWanted* __cdecl FindPlayerWanted(int)
     constexpr uintptr_t ADDR_HUD_CALL_PINFO      = 0x58FBD6; // call CHud::DrawPlayerInfo (E8 15 EF FF FF)
+    constexpr uintptr_t ADDR_HUD_CALL_DRAW       = 0x53E4FF; // call CHud::Draw inside Render2dStuff
     constexpr uintptr_t ADDR_HUD_DRAW            = 0x58FAE0; // CHud::Draw
     constexpr uintptr_t ADDR_HUD_DRAW_WANTED     = 0x58D9A0; // CHud::DrawWanted
     constexpr uintptr_t ADDR_HUD_DRAW_AREA_NAME  = 0x58AA50;
@@ -86,9 +87,12 @@ namespace GtaSA {
     constexpr uintptr_t ADDR_CAMERA_CODE_START   = 0x50A000; // CCam / CCamera code range
     constexpr uintptr_t ADDR_CAMERA_CODE_LEN     = 0x024000;
     constexpr uintptr_t ADDR_PAD_LOOK_BEHIND_PED = 0x53FEC0; // bool __thiscall CPad::GetLookBehindForPed(CPad*)
+    constexpr uintptr_t ADDR_MOUSE_WHEEL_UP      = 0xB7341B; // CPad::NewMouseControllerState.wheelUp (uint8_t)
+    constexpr uintptr_t ADDR_MOUSE_WHEEL_DOWN    = 0xB7341C; // CPad::NewMouseControllerState.wheelDown (uint8_t)
     constexpr uintptr_t OFF_WANTED_LEVEL         = 0x2C;     // CWanted::m_nWantedLevel (uint32_t)
 
     // CPed offsets (1.0 US)
+    constexpr uintptr_t OFF_PED_FLAGS         = 0x46C; // uint32_t m_nPedFlags (bit 0 = bIsStanding)
     constexpr uintptr_t OFF_PED_HEALTH        = 0x540;
     constexpr uintptr_t OFF_PED_MAX_HEALTH    = 0x544;
     constexpr uintptr_t OFF_PED_ARMOUR        = 0x548;
@@ -105,9 +109,18 @@ namespace GtaSA {
     }
 
     inline bool IsMenuActive() {
+        return (*reinterpret_cast<uint8_t*>(ADDR_MENU_ACTIVE) != 0);
+    }
+
+    inline bool IsGamePaused() {
         return (*reinterpret_cast<uint8_t*>(ADDR_MENU_ACTIVE) != 0) ||
                (*reinterpret_cast<uint8_t*>(ADDR_CODE_PAUSE) != 0) ||
                (*reinterpret_cast<uint8_t*>(ADDR_USER_PAUSE) != 0);
+    }
+
+    inline int GetScreenWidth() {
+        int w = *reinterpret_cast<int*>(ADDR_RS_GLOBAL_WIDTH);
+        return (w > 0) ? w : 1920;
     }
 
     inline bool IsCutsceneActive() {
@@ -144,6 +157,10 @@ namespace GtaSA {
 
     inline bool IsPlayerInVehicle(uintptr_t ped) {
         return (*reinterpret_cast<uintptr_t*>(ped + OFF_PED_VEHICLE) != 0);
+    }
+
+    inline bool IsPlayerStanding(uintptr_t ped) {
+        return ((*reinterpret_cast<uint32_t*>(ped + OFF_PED_FLAGS)) & 0x1u) != 0;
     }
 
     inline uint8_t GetActiveWeaponSlot(uintptr_t ped) {

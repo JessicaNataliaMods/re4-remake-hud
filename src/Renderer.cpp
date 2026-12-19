@@ -39,7 +39,11 @@ namespace {
         if (w == 0 || h == 0) return false;
 
         if (!tex) {
-            if (FAILED(device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr)) || !tex) {
+            HRESULT hr = device->CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &tex, nullptr);
+            if (FAILED(hr) || !tex) {
+                hr = device->CreateTexture(w, h, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr);
+            }
+            if (FAILED(hr) || !tex) {
                 return false;
             }
         }
@@ -82,18 +86,20 @@ void Renderer::Initialize(IDirect3DDevice9* device, const std::wstring& iconsDir
 }
 
 void Renderer::OnLostDevice() {
-    if (m_stateBlock) {
-        m_stateBlock->Release();
-        m_stateBlock = nullptr;
-    }
+    Shutdown();
+    m_lastRingKey = 0xFFFFFFFF;
 }
 
 void Renderer::OnResetDevice(IDirect3DDevice9* device) {
     m_device = device;
+    m_lastRingKey = 0xFFFFFFFF;
 }
 
 void Renderer::Shutdown() {
-    OnLostDevice();
+    if (m_stateBlock) {
+        m_stateBlock->Release();
+        m_stateBlock = nullptr;
+    }
     if (m_slotGlowTex)     { m_slotGlowTex->Release();     m_slotGlowTex = nullptr; }
     if (m_healthRingTex)   { m_healthRingTex->Release();   m_healthRingTex = nullptr; }
     if (m_starActiveTex)   { m_starActiveTex->Release();   m_starActiveTex = nullptr; }
@@ -109,6 +115,7 @@ void Renderer::Shutdown() {
     }
     m_textCache.clear();
     m_icons.Shutdown();
+    m_lastRingKey = 0xFFFFFFFF;
     m_device = nullptr;
 }
 
@@ -413,29 +420,65 @@ void Renderer::UpdateHealthRingTexture(const HudState& state, const ModConfig& c
     UploadBitmapToTexture(m_device, bmp, m_healthRingTex);
 }
 
-void Renderer::Begin2D(IDirect3DDevice9* device) {
+void Renderer::Begin2D(IDirect3DDevice9* device, int screenW, int screenH) {
     m_device = device;
-    if (!m_stateBlock) {
-        device->CreateStateBlock(D3DSBT_ALL, &m_stateBlock);
-    }
     if (m_stateBlock) {
-        m_stateBlock->Capture();
+        if (FAILED(m_stateBlock->Capture())) {
+            m_stateBlock->Release();
+            m_stateBlock = nullptr;
+        }
     }
+    if (!m_stateBlock) {
+        if (SUCCEEDED(device->CreateStateBlock(D3DSBT_ALL, &m_stateBlock)) && m_stateBlock) {
+            m_stateBlock->Capture();
+        }
+    }
+
+    D3DVIEWPORT9 fullVp{};
+    fullVp.X = 0;
+    fullVp.Y = 0;
+    fullVp.Width  = static_cast<DWORD>(screenW);
+    fullVp.Height = static_cast<DWORD>(screenH);
+    fullVp.MinZ   = 0.0f;
+    fullVp.MaxZ   = 1.0f;
+    device->SetViewport(&fullVp);
 
     device->SetVertexShader(nullptr);
     device->SetPixelShader(nullptr);
+
+    device->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+    device->SetRenderState(D3DRS_SHADEMODE, D3DSHADE_GOURAUD);
     device->SetRenderState(D3DRS_LIGHTING, FALSE);
+    device->SetRenderState(D3DRS_SPECULARENABLE, FALSE);
+    device->SetRenderState(D3DRS_VERTEXBLEND, D3DVBF_DISABLE);
+    device->SetRenderState(D3DRS_INDEXEDVERTEXBLENDENABLE, FALSE);
+    device->SetRenderState(D3DRS_POINTSPRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_MULTISAMPLEANTIALIAS, FALSE);
+    device->SetRenderState(D3DRS_DEPTHBIAS, 0);
+    device->SetRenderState(D3DRS_SLOPESCALEDEPTHBIAS, 0);
     device->SetRenderState(D3DRS_ZENABLE, FALSE);
     device->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_STENCILENABLE, FALSE);
     device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
     device->SetRenderState(D3DRS_FOGENABLE, FALSE);
+    device->SetRenderState(D3DRS_CLIPPING, FALSE);
+    device->SetRenderState(D3DRS_CLIPPLANEENABLE, 0);
+    device->SetRenderState(D3DRS_SRGBWRITEENABLE, FALSE);
+    device->SetRenderState(D3DRS_COLORWRITEENABLE,
+        D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA);
     device->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     device->SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    device->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
     device->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     device->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     device->SetRenderState(D3DRS_SEPARATEALPHABLENDENABLE, FALSE);
     device->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE);
 
+    device->SetTexture(1, nullptr);
+    device->SetTexture(2, nullptr);
+    device->SetTexture(3, nullptr);
+    device->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
+    device->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
     device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
     device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
     device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
@@ -445,6 +488,7 @@ void Renderer::Begin2D(IDirect3DDevice9* device) {
     device->SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
     device->SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
+    device->SetSamplerState(0, D3DSAMP_SRGBTEXTURE, FALSE);
     device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
     device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE);
@@ -471,6 +515,10 @@ void Renderer::DrawRectGradientV(float x, float y, float w, float h, D3DCOLOR to
         { x + w - 0.5f, y + h - 0.5f, 0.0f, 1.0f, bottomColor }
     };
     m_device->SetTexture(0, nullptr);
+    m_device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+    m_device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+    m_device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+    m_device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
     m_device->SetFVF(FVF_2D);
     m_device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(Vertex2D));
 }
@@ -491,6 +539,12 @@ void Renderer::DrawTexturedQuad(IDirect3DTexture9* tex, float x, float y, float 
         { x + w - 0.5f, y + h - 0.5f, 0.0f, 1.0f, tint, 1.0f, 1.0f }
     };
     m_device->SetTexture(0, tex);
+    m_device->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    m_device->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    m_device->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    m_device->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    m_device->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    m_device->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
     m_device->SetFVF(FVF_TEX2D);
     m_device->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, v, sizeof(VertexTex2D));
     m_device->SetTexture(0, nullptr);
@@ -864,13 +918,18 @@ void Renderer::DrawWantedHUD(int screenW, int screenH, float s, const ModConfig&
 
 void Renderer::Render(IDirect3DDevice9* device, int screenW, int screenH, const ModConfig& cfg, const HudState& state) {
     if (!device || screenW <= 0 || screenH <= 0) return;
+    if (device->TestCooperativeLevel() != D3D_OK) return;
+
+    if (!m_slotGlowTex || !m_mouseTex[4]) {
+        BuildStaticTextures(cfg);
+    }
 
     float baseScale = (static_cast<float>(screenH) / 1080.0f) * cfg.hudScale;
-    if (baseScale < 0.45f) baseScale = 0.45f;
+    if (!std::isfinite(baseScale) || baseScale < 0.45f) baseScale = 0.45f;
 
-    Begin2D(device);
-    DrawHealthHUD(screenW, screenH, baseScale, cfg, state);
-    DrawWeaponCross(screenW, screenH, baseScale, cfg, state);
-    DrawWantedHUD(screenW, screenH, baseScale, cfg, state);
+    Begin2D(device, screenW, screenH);
+    if (cfg.enableHealthHUD)   DrawHealthHUD(screenW, screenH, baseScale, cfg, state);
+    if (cfg.enableWeaponCross) DrawWeaponCross(screenW, screenH, baseScale, cfg, state);
+    if (cfg.showWantedStars)   DrawWantedHUD(screenW, screenH, baseScale, cfg, state);
     End2D(device);
 }
